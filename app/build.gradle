@@ -4,6 +4,8 @@ plugins {
 }
 
 android {
+    namespace = "com.dan.simplerawcamera"
+
     signingConfigs {
         'default' {
             File keystoreConfigFile = file('keystore.config')
@@ -18,13 +20,12 @@ android {
             }
         }
     }
-    compileSdkVersion 30
-    buildToolsVersion "30.0.2"
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.dan.simplerawcamera"
         minSdkVersion 28
-        targetSdkVersion 30
+        targetSdk 36
         versionCode 15
         versionName '2.15'
 
@@ -39,7 +40,7 @@ android {
         }
         release {
             minifyEnabled true
-            shrinkResources true
+            shrinkResources = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
@@ -48,7 +49,8 @@ android {
         targetCompatibility JavaVersion.VERSION_1_8
     }
     buildFeatures {
-        dataBinding true
+        dataBinding = true
+        buildConfig = true
     }
     kotlinOptions {
         jvmTarget = '1.8'

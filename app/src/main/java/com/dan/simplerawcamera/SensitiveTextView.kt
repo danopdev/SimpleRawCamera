@@ -50,10 +50,8 @@ class SensitiveTextView : AppCompatTextView {
         setBackgroundColor(BG_COLOR_NORMAL)
     }
 
-    override fun onDraw(canvas: Canvas?) {
+    override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-
-        if (null == canvas) return
 
         var charLeft = "+"
         var charRight = "+"
