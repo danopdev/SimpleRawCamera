@@ -25,6 +25,7 @@ import android.util.Log
 import android.util.Size
 import android.view.*
 import android.widget.SeekBar
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintSet
@@ -183,7 +184,12 @@ class CameraActivity : AppCompatActivity() {
     private var mRotatedPreviewHeight = 3
 
     private var mFirstCall = true
+    @Volatile
     private var mSurfaceIsCreated = false
+    @Volatile
+    private var mIsResumed = false
+    private val mCameraLock = Any()
+    private var mCameraGeneration = 0
 
     private var mSaveFolder: DocumentFile? = null
 
@@ -305,38 +311,81 @@ class CameraActivity : AppCompatActivity() {
     private val mSurfaceHolderCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
             mSurfaceIsCreated = true
-            selectCamera(settings.cameraIndex)
+            if (mIsResumed) selectCamera(settings.cameraIndex)
         }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-            selectCamera(settings.cameraIndex)
+            if (mIsResumed) selectCamera(settings.cameraIndex)
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             mSurfaceIsCreated = false
+            mSelectCameraTimer?.cancel()
+            mSelectCameraTimer = null
+            closeCamera()
         }
     }
 
     /** Camera state */
-    private val mCameraCaptureSessionStateCallback = object : CameraCaptureSession.StateCallback() {
-        override fun onConfigureFailed(session: CameraCaptureSession) {}
+    private fun createCameraCaptureSessionStateCallback(generation: Int) =
+        object : CameraCaptureSession.StateCallback() {
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                session.close()
+                failCameraOpen(generation, "Capture session configuration failed")
+            }
 
-        override fun onConfigured(session: CameraCaptureSession) {
-            val cameraDevice = mCameraDevice ?: return
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (!isCurrentCameraGeneration(generation)) {
+                    session.close()
+                    return
+                }
 
-            mCameraCaptureSession = session
+                val cameraDevice = mCameraDevice
+                if (cameraDevice == null) {
+                    session.close()
+                    failCameraOpen(generation, "Camera closed before preview was ready")
+                    return
+                }
 
-            callSafe {
-                val captureRequestBuilder =
-                    cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-                captureRequestBuilder.addTarget(mBinding.surfaceView.holder.surface)
-                captureRequestBuilder.addTarget(mImageReaderHisto.surface)
+                val accepted = synchronized(mCameraLock) {
+                    if (isCurrentCameraGeneration(generation)) {
+                        mCameraCaptureSession = session
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!accepted) {
+                    session.close()
+                    return
+                }
 
-                mCaptureRequestBuilder = captureRequestBuilder
-                setupCapturePreviewRequest(true)
+                try {
+                    val captureRequestBuilder =
+                        cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                    captureRequestBuilder.addTarget(mBinding.surfaceView.holder.surface)
+                    captureRequestBuilder.addTarget(mImageReaderHisto.surface)
+
+                    val requestAccepted = synchronized(mCameraLock) {
+                        if (isCurrentCameraGeneration(generation) && mCameraCaptureSession === session) {
+                            mCaptureRequestBuilder = captureRequestBuilder
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!requestAccepted) {
+                        session.close()
+                        return
+                    }
+
+                    setupCapturePreviewRequest(true)
+                } catch (e: Exception) {
+                    Log.e("CAMERA", "Unable to initialize camera preview", e)
+                    failCameraOpen(generation, "Unable to initialize camera preview")
+                }
             }
         }
-    }
 
     /** Take photo callback */
     private val mCameraCaptureSessionPhotoCaptureCallback =
@@ -427,73 +476,150 @@ class CameraActivity : AppCompatActivity() {
         }
 
     /** Camera state */
-    private val mCameraDeviceStateCallback = object : CameraDevice.StateCallback() {
-        override fun onDisconnected(p0: CameraDevice) {}
-
-        override fun onError(p0: CameraDevice, p1: Int) {}
-
-        @Suppress("DEPRECATION")
-        override fun onOpened(cameraDevice: CameraDevice) {
-            val cameraInfo = mCameraInfo ?: return
-            mCameraDevice = cameraDevice
-
-            val sizes = cameraInfo.streamConfigurationMap.getOutputSizes(ImageFormat.YUV_420_888)
-            if (null == sizes || sizes.isEmpty()) throw Exception("No sizes available")
-            val previewSize = getBestResolution(
-                mBinding.surfaceView.width,
-                cameraInfo.rawSize.width.toFloat() / cameraInfo.rawSize.height,
-                sizes
-            )
-
-            mRotatedPreviewWidth =
-                if (cameraInfo.areDimensionsSwapped) previewSize.height else previewSize.width
-            mRotatedPreviewHeight =
-                if (cameraInfo.areDimensionsSwapped) previewSize.width else previewSize.height
-
-            runOnUiThread {
-                mBinding.frameView.setDebugInfo(FrameView.DEBUG_INFO_CAMERA_STATE, "Camera: open")
-                mBinding.surfaceView.holder.setFixedSize(
-                    mRotatedPreviewWidth,
-                    mRotatedPreviewHeight
-                )
+    private fun createCameraDeviceStateCallback(generation: Int) =
+        object : CameraDevice.StateCallback() {
+            override fun onDisconnected(cameraDevice: CameraDevice) {
+                cameraDevice.close()
+                if (isCurrentCameraGeneration(generation)) {
+                    failCameraOpen(generation, "Camera disconnected")
+                }
             }
 
-            try {
-                val outputSurfaces = mutableListOf(
-                    mBinding.surfaceView.holder.surface,
-                    mImageReaderHisto.surface
-                )
-
-                mImageReaderJpeg = createImageReader(cameraInfo.jpegSize, ImageFormat.JPEG)
-                mImageReaderDng = createImageReader(cameraInfo.rawSize, ImageFormat.RAW_SENSOR)
-
-                mImageReaderJpeg?.let { outputSurfaces.add(it.surface) }
-                mImageReaderDng?.let { outputSurfaces.add(it.surface) }
-
-                val outputConfigs = mutableListOf<OutputConfiguration>()
-
-                outputSurfaces.forEach {
-                    outputConfigs.add(OutputConfiguration(1, it))
+            override fun onError(cameraDevice: CameraDevice, error: Int) {
+                cameraDevice.close()
+                if (isCurrentCameraGeneration(generation)) {
+                    val reason = when (error) {
+                        CameraDevice.StateCallback.ERROR_CAMERA_IN_USE -> "Camera is in use by another app"
+                        CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE -> "Too many cameras are in use"
+                        CameraDevice.StateCallback.ERROR_CAMERA_DISABLED -> "Camera is disabled"
+                        CameraDevice.StateCallback.ERROR_CAMERA_DEVICE -> "Camera device error"
+                        CameraDevice.StateCallback.ERROR_CAMERA_SERVICE -> "Camera service error"
+                        else -> "Camera error"
+                    }
+                    failCameraOpen(generation, reason)
                 }
+            }
 
-                val physicalId = cameraInfo.physicalId
-                if (null != physicalId) {
-                    outputConfigs.forEach {
-                        it.setPhysicalCameraId(physicalId)
+            @Suppress("DEPRECATION")
+            override fun onOpened(cameraDevice: CameraDevice) {
+                val accepted = synchronized(mCameraLock) {
+                    if (isCurrentCameraGeneration(generation)) {
+                        mCameraDevice = cameraDevice
+                        true
+                    } else {
+                        false
                     }
                 }
+                if (!accepted) {
+                    cameraDevice.close()
+                    return
+                }
 
-                val sessionConfiguration = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
-                    outputConfigs,
-                    mExecutor,
-                    mCameraCaptureSessionStateCallback
-                )
+                val cameraInfo = mCameraInfo
+                if (cameraInfo == null) {
+                    cameraDevice.close()
+                    failCameraOpen(generation, "Camera information is unavailable")
+                    return
+                }
 
-                cameraDevice.createCaptureSession(sessionConfiguration)
-            } catch (e: Exception) {
-                e.printStackTrace()
+                try {
+                    val sizes = cameraInfo.streamConfigurationMap.getOutputSizes(ImageFormat.YUV_420_888)
+                    if (sizes.isNullOrEmpty()) throw IllegalStateException("No preview sizes available")
+                    val previewSize = getBestResolution(
+                        mBinding.surfaceView.width,
+                        cameraInfo.rawSize.width.toFloat() / cameraInfo.rawSize.height,
+                        sizes
+                    )
+
+                    mRotatedPreviewWidth =
+                        if (cameraInfo.areDimensionsSwapped) previewSize.height else previewSize.width
+                    mRotatedPreviewHeight =
+                        if (cameraInfo.areDimensionsSwapped) previewSize.width else previewSize.height
+
+                    runOnUiThread {
+                        if (isCurrentCameraGeneration(generation)) {
+                            mBinding.frameView.setDebugInfo(FrameView.DEBUG_INFO_CAMERA_STATE, "Camera: open")
+                            mBinding.surfaceView.holder.setFixedSize(
+                                mRotatedPreviewWidth,
+                                mRotatedPreviewHeight
+                            )
+                        }
+                    }
+
+                    val outputSurfaces = mutableListOf(
+                        mBinding.surfaceView.holder.surface,
+                        mImageReaderHisto.surface
+                    )
+
+                    val jpegReader = createImageReader(cameraInfo.jpegSize, ImageFormat.JPEG)
+                    val dngReader = try {
+                        createImageReader(cameraInfo.rawSize, ImageFormat.RAW_SENSOR)
+                    } catch (e: Exception) {
+                        closeImageReader(jpegReader)
+                        throw e
+                    }
+                    val readersAccepted = synchronized(mCameraLock) {
+                        if (isCurrentCameraGeneration(generation)) {
+                            mImageReaderJpeg = jpegReader
+                            mImageReaderDng = dngReader
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!readersAccepted) {
+                        closeImageReader(jpegReader)
+                        closeImageReader(dngReader)
+                        cameraDevice.close()
+                        return
+                    }
+
+                    outputSurfaces.add(jpegReader.surface)
+                    outputSurfaces.add(dngReader.surface)
+
+                    val outputConfigs = mutableListOf<OutputConfiguration>()
+
+                    outputSurfaces.forEach {
+                        outputConfigs.add(OutputConfiguration(1, it))
+                    }
+
+                    val physicalId = cameraInfo.physicalId
+                    if (null != physicalId) {
+                        outputConfigs.forEach {
+                            it.setPhysicalCameraId(physicalId)
+                        }
+                    }
+
+                    val sessionConfiguration = SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR,
+                        outputConfigs,
+                        mExecutor,
+                        createCameraCaptureSessionStateCallback(generation)
+                    )
+
+                    cameraDevice.createCaptureSession(sessionConfiguration)
+                } catch (e: Exception) {
+                    Log.e("CAMERA", "Unable to open camera preview", e)
+                    failCameraOpen(generation, "Unable to open camera preview")
+                }
             }
+        }
+
+    private fun isCurrentCameraGeneration(generation: Int): Boolean =
+        synchronized(mCameraLock) {
+            generation == mCameraGeneration && mIsResumed && mSurfaceIsCreated
+        }
+
+    private fun failCameraOpen(generation: Int, reason: String) {
+        if (!isCurrentCameraGeneration(generation)) return
+        closeCamera()
+        runOnUiThread {
+            mBinding.frameView.setDebugInfo(FrameView.DEBUG_INFO_CAMERA_STATE, "Camera: error")
+            Toast.makeText(
+                this,
+                getString(R.string.camera_open_failed, reason),
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -663,11 +789,13 @@ class CameraActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        mIsResumed = true
         mOrientationEventListener?.enable()
         if (mSurfaceIsCreated) selectCamera(settings.cameraIndex)
     }
 
     override fun onPause() {
+        mIsResumed = false
         mSelectCameraTimer?.cancel()
         mSelectCameraTimer = null
 
@@ -683,6 +811,17 @@ class CameraActivity : AppCompatActivity() {
         mBinding.frameView.showTakePhotoIcon(false)
 
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        mSelectCameraTimer?.cancel()
+        mSelectCameraTimer = null
+        closeCamera()
+        if (::mHandler.isInitialized) {
+            closeImageReader(mImageReaderHisto)
+            mThread.quitSafely()
+        }
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1554,6 +1693,8 @@ class CameraActivity : AppCompatActivity() {
     /** Select the camera */
     @SuppressLint("MissingPermission")
     private fun selectCamera(index: Int, async: Boolean = false) {
+        if (!mIsResumed || !mSurfaceIsCreated) return
+
         mSelectCameraTimer?.cancel()
         mSelectCameraTimer = null
 
@@ -1584,36 +1725,50 @@ class CameraActivity : AppCompatActivity() {
         set.setDimensionRatio(mBinding.layoutWithRatio.id, "${cameraInfo.rawSize.width}:${cameraInfo.rawSize.height}")
         set.applyTo(mBinding.layoutView)
 
-        closeImageReader(mImageReaderJpeg)
-        closeImageReader(mImageReaderDng)
-
-        mImageReaderJpeg = null
-        mImageReaderDng = null
-
         updateSliders()
 
         mBinding.frameView.setDebugInfo(FrameView.DEBUG_INFO_CAMERA_STATE, "Camera: opening")
 
-        callSafe {
-            mCameraManager.openCamera(cameraInfo.id, mExecutor, mCameraDeviceStateCallback)
+        val generation = synchronized(mCameraLock) { mCameraGeneration }
+        try {
+            mCameraManager.openCamera(
+                cameraInfo.id,
+                mExecutor,
+                createCameraDeviceStateCallback(generation)
+            )
+        } catch (e: Exception) {
+            Log.e("CAMERA", "Unable to request camera", e)
+            failCameraOpen(generation, "Unable to open camera")
         }
     }
 
     private fun closeCamera() {
-        val cameraCaptureSession = mCameraCaptureSession
+        val resources = synchronized(mCameraLock) {
+            mCameraGeneration++
+            val session = mCameraCaptureSession
+            val device = mCameraDevice
+            val jpeg = mImageReaderJpeg
+            val dng = mImageReaderDng
+            mCameraCaptureSession = null
+            mCameraDevice = null
+            mImageReaderJpeg = null
+            mImageReaderDng = null
+            mCaptureRequestBuilder = null
+            Triple(session, device, Pair(jpeg, dng))
+        }
+        val cameraCaptureSession = resources.first
+        val cameraDevice = resources.second
         if (null != cameraCaptureSession) {
             callSafe{ cameraCaptureSession.stopRepeating() }
             callSafe{ cameraCaptureSession.close() }
-            mCameraCaptureSession = null
         }
 
-        val cameraDevice = mCameraDevice
         if (null != cameraDevice) {
             callSafe{ cameraDevice.close() }
-            mCameraDevice = null
         }
 
-        mCaptureRequestBuilder = null
+        closeImageReader(resources.third.first)
+        closeImageReader(resources.third.second)
 
         mBinding.frameView.setDebugInfo(FrameView.DEBUG_INFO_CAMERA_STATE, "Camera: closed")
     }
