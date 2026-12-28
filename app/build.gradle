@@ -9,6 +9,11 @@ android {
     signingConfigs {
         'default' {
             File keystoreConfigFile = file('keystore.config')
+
+            if (!keystoreConfigFile.exists()) {
+                keystoreConfigFile = file("${System.getProperty('user.home')}/.android/keystore.config")
+            }
+
             if (keystoreConfigFile.exists()) {
                 Properties keystoreProps = new Properties()
                 keystoreProps.load(new FileInputStream(keystoreConfigFile))
@@ -34,26 +39,25 @@ android {
 
     buildTypes {
         debug {
-            if (file('keystore.config').exists()) {
-                signingConfig signingConfigs.'default'
-            }
+            signingConfig signingConfigs.'default'
         }
         release {
+            signingConfig signingConfigs.'default'
             minifyEnabled true
-            shrinkResources = true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
     buildFeatures {
         dataBinding = true
         buildConfig = true
     }
     kotlinOptions {
-        jvmTarget = '1.8'
+        jvmTarget = '17'
     }
 }
 
