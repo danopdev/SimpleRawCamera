@@ -1780,6 +1780,9 @@ class CameraActivity : AppCompatActivity() {
         mPhotoInProgress = false
         settings.cameraIndex = index
         val cameraInfo = mCameraList[index]
+        if (settings.validateForCamera(cameraInfo)) {
+            settings.saveProperties()
+        }
         mCameraInfo = cameraInfo
         mFocusState = FOCUS_STATE_MANUAL
 
