@@ -35,6 +35,7 @@ import androidx.documentfile.provider.DocumentFile
 import com.dan.simplerawcamera.databinding.ActivityMainBinding
 import kotlinx.coroutines.*
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.Executor
@@ -51,6 +52,12 @@ import kotlin.system.exitProcess
  Main camera view
  */
 class CameraActivity : AppCompatActivity() {
+
+    private data class PendingPhotoSave(
+        val fileName: String,
+        val mimeType: String,
+        val imageBytes: ByteArray
+    )
 
     companion object {
         val PERMISSIONS = arrayOf(
@@ -69,7 +76,7 @@ class CameraActivity : AppCompatActivity() {
         const val PHOTO_TAKE_COMPLETED = 1
         const val PHOTO_TAKE_JPEG = 2
         const val PHOTO_TAKE_DNG = 4
-        const val PHOTO_TAKE_OUT_OF_MEMORY = 8
+        const val PHOTO_TAKE_WAITING_FOR_SAVE = 8
 
         const val FOCUS_STATE_MANUAL = 0
         const val FOCUS_STATE_CLICK = 1
@@ -81,7 +88,7 @@ class CameraActivity : AppCompatActivity() {
         const val PHOTO_MODE_MACRO = 2
         const val PHOTO_MODE_MAX = 3
 
-        const val MEMORY_RETRY_TIMEOUT = 250L //ms
+        const val SAVE_QUEUE_RETRY_TIMEOUT = 250L //ms
 
         const val SELECT_CAMERA_ASYNC_DELAY = 250L //ms
 
@@ -96,6 +103,19 @@ class CameraActivity : AppCompatActivity() {
         }
 
         fun getFreeMemInfo(): Long = getMemInfo().first
+
+        fun getFreeHeapBytes(): Long {
+            val runtime = Runtime.getRuntime()
+            val usedHeapBytes = runtime.totalMemory() - runtime.freeMemory()
+            return (runtime.maxMemory() - usedHeapBytes).coerceAtLeast(0L)
+        }
+
+        fun getSaveQueueBudgetBytes(): Long {
+            val heapBudgetBytes = Runtime.getRuntime().maxMemory() / 4L
+            val freeBudgetBytes = getFreeHeapBytes() / 2L
+            val minimumBudgetBytes = 16L * 1024L * 1024L
+            return minOf(heapBudgetBytes, freeBudgetBytes).coerceAtLeast(minimumBudgetBytes)
+        }
 
         /** Get photo name */
         fun getPhotoBaseFileName(timestamp: Long): String =
@@ -195,8 +215,11 @@ class CameraActivity : AppCompatActivity() {
 
     private var mLocation: Location? = null
 
-    private val mSaveAsyncMQ = mutableListOf<Triple<String, String, ByteArray>>()
+    private val mSaveAsyncMQ = mutableListOf<PendingPhotoSave>()
     private var mSaveAsyncBusy = false
+    private var mSaveAsyncQueuedBytes = 0L
+    private var mSaveAsyncBusyBytes = 0L
+    private var mCaptureRetryTimer: Timer? = null
 
     private var mOrientationEventListener: OrientationEventListener? = null
     private var mScreenOrientation: Int = 0
@@ -746,6 +769,7 @@ class CameraActivity : AppCompatActivity() {
     private fun sequenceOrMacroStop() {
         mSequenceTimer?.cancel()
         mSequenceTimer = null
+        cancelCaptureRetry()
         mSequenceStarted = false
         mBinding.frameView.setSequencePhotoDelay(0)
         mPhotoCounter = 0
@@ -1470,48 +1494,54 @@ class CameraActivity : AppCompatActivity() {
     private fun saveAsyncNextItem() {
         mBinding.frameView.updateDebugMemInfo()
 
-        if(!mSaveAsyncBusy && mSaveAsyncMQ.isNotEmpty()) {
+        if (!mSaveAsyncBusy && mSaveAsyncMQ.isNotEmpty()) {
             mSaveAsyncBusy = true
             mBinding.frameView.showSavePhotosIcon(true)
-            val item = mSaveAsyncMQ.get(0)
-            mSaveAsyncMQ.removeAt(0)
+            val item = mSaveAsyncMQ.removeAt(0)
+            mSaveAsyncQueuedBytes -= item.imageBytes.size
+            mSaveAsyncBusyBytes = item.imageBytes.size.toLong()
 
             GlobalScope.launch(Dispatchers.IO) {
-                val fileName = item.first
-                val mimeType = item.second
-                val byteArray = item.third
                 var failed = true
+                var destination: DocumentFile? = null
 
                 try {
-                    mSaveFolder?.let { saveFolder ->
-                        saveFolder.createFile(mimeType, fileName)?.let { newFile ->
-                            contentResolver.openOutputStream(newFile.uri)?.let { outputStream ->
-                                outputStream.write(byteArray)
-                                outputStream.close()
-                                failed = false
-                            }
-                        }
-                    }
+                    val saveFolder = mSaveFolder ?: throw IOException("Save folder is unavailable")
+                    val newFile = saveFolder.createFile(item.mimeType, item.fileName)
+                        ?: throw IOException("Unable to create destination file")
+                    destination = newFile
+                    val outputStream = contentResolver.openOutputStream(newFile.uri)
+                        ?: throw IOException("Unable to open destination file")
+                    outputStream.use { it.write(item.imageBytes) }
+                    failed = false
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    Log.e("SAVE_PHOTO", "Unable to save ${item.fileName}", e)
+                    destination?.delete()
                 }
 
                 runOnUiThread {
                     mSaveAsyncBusy = false
+                    mSaveAsyncBusyBytes = 0L
                     if (failed) mBinding.frameView.showSaveError()
                     saveAsyncNextItem()
                 }
             }
-        } else if(!mSaveAsyncBusy) {
+        } else if (!mSaveAsyncBusy) {
             mBinding.frameView.showSavePhotosIcon(false)
         }
     }
 
-    private fun saveAsync(fileName: String, mimeType: String, byteArray: ByteArray) {
+    private fun saveAsync(fileName: String, mimeType: String, imageBytes: ByteArray) {
         runOnUiThread {
-            mSaveAsyncMQ.add(Triple(fileName, mimeType, byteArray))
+            mSaveAsyncMQ.add(PendingPhotoSave(fileName, mimeType, imageBytes))
+            mSaveAsyncQueuedBytes += imageBytes.size
             saveAsyncNextItem()
         }
+    }
+
+    private fun reportPhotoSaveError(message: String, error: Exception) {
+        Log.e("SAVE_PHOTO", message, error)
+        runOnUiThread { mBinding.frameView.showSaveError() }
     }
 
     private fun saveImage(imageReader: ImageReader, captureResult: TotalCaptureResult? = null) {
@@ -1548,17 +1578,21 @@ class CameraActivity : AppCompatActivity() {
             mCameraInfo?.let { cameraInfo ->
                 val outputStream = ByteArrayOutputStream()
                 val dngCreator = DngCreator(cameraInfo.cameraCharacteristics, captureResult)
-                mLocation?.let { dngCreator.setLocation(it) }
-                dngCreator.setOrientation(mPhotoExifOrientation)
-                dngCreator.writeImage(outputStream, image)
-                saveAsync(
-                    "$mPhotoFileNameBase.dng",
-                    "image/x-adobe-dng",
-                    outputStream.toByteArray()
-                )
+                try {
+                    mLocation?.let { dngCreator.setLocation(it) }
+                    dngCreator.setOrientation(mPhotoExifOrientation)
+                    dngCreator.writeImage(outputStream, image)
+                    saveAsync(
+                        "$mPhotoFileNameBase.dng",
+                        "image/x-adobe-dng",
+                        outputStream.toByteArray()
+                    )
+                } finally {
+                    dngCreator.close()
+                }
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            reportPhotoSaveError("Unable to prepare DNG photo", e)
         }
         Log.i("TAKE_PHOTO", "DNG: Save ends")
     }
@@ -1566,14 +1600,12 @@ class CameraActivity : AppCompatActivity() {
     private fun saveJpeg(image: Image) {
         Log.i("TAKE_PHOTO", "JPEG: Save starts")
         try {
-            val outputStream = ByteArrayOutputStream()
             val buffer = image.planes[0].buffer
             val bytes = ByteArray(buffer.remaining())
             buffer.get(bytes)
-            outputStream.write(bytes)
-            saveAsync("$mPhotoFileNameBase.jpg", "image/jpeg", outputStream.toByteArray())
+            saveAsync("$mPhotoFileNameBase.jpg", "image/jpeg", bytes)
         } catch (e: Exception) {
-            e.printStackTrace()
+            reportPhotoSaveError("Unable to prepare JPEG photo", e)
         }
         Log.i("TAKE_PHOTO", "JPEG: Save ends")
     }
@@ -1595,7 +1627,10 @@ class CameraActivity : AppCompatActivity() {
     }
 
     /** Start taking a photo */
-    private fun takePhoto(newFile: Boolean = false, start: Boolean = false) {
+    private fun takePhoto(
+        newFile: Boolean = false,
+        start: Boolean = false
+    ) {
         runOnUiThread {
             mBinding.frameView.updateDebugMemInfo()
 
@@ -1626,22 +1661,25 @@ class CameraActivity : AppCompatActivity() {
             val cameraInfo = mCameraInfo
 
             if (takeNewPhoto && null != captureRequestBuilder && null != cameraCaptureSession && null != cameraInfo) {
-                var minMem =
-                    when (settings.takePhotoModes) {
-                        Settings.PHOTO_TYPE_DNG -> cameraInfo.estimatedDngSize * 2
-                        Settings.PHOTO_TYPE_JPEG -> cameraInfo.estimatedJpegSize
-                        else -> cameraInfo.estimatedDngSize * 2 + cameraInfo.estimatedJpegSize
-                    }
-                minMem = 1 + minMem / (1024 * 1024) //convert to MB
+                val pendingSaveCount = mSaveAsyncMQ.size + if (mSaveAsyncBusy) 1 else 0
+                val estimatedPhotoBytes = when (settings.takePhotoModes) {
+                    Settings.PHOTO_TYPE_DNG -> cameraInfo.estimatedDngSize.toLong() * 2
+                    Settings.PHOTO_TYPE_JPEG -> cameraInfo.estimatedJpegSize.toLong()
+                    else -> cameraInfo.estimatedDngSize.toLong() * 2 +
+                        cameraInfo.estimatedJpegSize.toLong()
+                }
+                val freeHeapBytes = getFreeHeapBytes()
+                val queueBytes = mSaveAsyncQueuedBytes + mSaveAsyncBusyBytes
+                val queuePressure = pendingSaveCount > 0 &&
+                    queueBytes + estimatedPhotoBytes > getSaveQueueBudgetBytes()
+                val memoryPressure = estimatedPhotoBytes > freeHeapBytes
 
-                if (mSaveAsyncMQ.isNotEmpty() && minMem > getFreeMemInfo()) {
-                    Log.i("TAKE_PHOTO", "Not enough memory")
-                    mPhotoTakeMask = PHOTO_TAKE_OUT_OF_MEMORY
-                    Timer("Out of memory", false).schedule(MEMORY_RETRY_TIMEOUT) {
-                        mPhotoTakeMask = 0
-                        takePhoto(false)
-                    }
+                if (queuePressure || memoryPressure) {
+                    Log.i("TAKE_PHOTO", "Waiting for photo saves to complete")
+                    mPhotoInProgress = false
+                    scheduleCaptureRetry()
                 } else {
+                    cancelCaptureRetry()
                     Log.i("TAKE_PHOTO", "New photo")
 
                     mPhotoInProgress = true
@@ -1670,6 +1708,30 @@ class CameraActivity : AppCompatActivity() {
                     setupCapturePreviewRequest()
                 }
             }
+        }
+    }
+
+    private fun scheduleCaptureRetry() {
+        if (mCaptureRetryTimer != null) return
+
+        mPhotoTakeMask = PHOTO_TAKE_WAITING_FOR_SAVE
+        mCaptureRetryTimer = Timer("Photo save queue retry", true).apply {
+            schedule(SAVE_QUEUE_RETRY_TIMEOUT) {
+                runOnUiThread {
+                    mCaptureRetryTimer?.cancel()
+                    mCaptureRetryTimer = null
+                    cancelCaptureRetry()
+                    setupCapturePreviewRequest()
+                }
+            }
+        }
+    }
+
+    private fun cancelCaptureRetry() {
+        mCaptureRetryTimer?.cancel()
+        mCaptureRetryTimer = null
+        if (mPhotoTakeMask == PHOTO_TAKE_WAITING_FOR_SAVE) {
+            mPhotoTakeMask = 0
         }
     }
 
@@ -1743,6 +1805,7 @@ class CameraActivity : AppCompatActivity() {
     }
 
     private fun closeCamera() {
+        cancelCaptureRetry()
         val resources = synchronized(mCameraLock) {
             mCameraGeneration++
             val session = mCameraCaptureSession
