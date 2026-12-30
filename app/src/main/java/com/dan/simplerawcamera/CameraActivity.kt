@@ -32,6 +32,7 @@ import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.lifecycleScope
 import com.dan.simplerawcamera.databinding.ActivityMainBinding
 import kotlinx.coroutines.*
 import java.io.ByteArrayOutputStream
@@ -267,7 +268,7 @@ class CameraActivity : AppCompatActivity() {
 
             val rowStride = yPlane.rowStride
 
-            GlobalScope.launch(Dispatchers.Default) {
+            lifecycleScope.launch(Dispatchers.Default) {
                 values.fill(0)
 
                 for (line in 0 until imageH) {
@@ -311,7 +312,7 @@ class CameraActivity : AppCompatActivity() {
                     colors[bmpWidth - 1 + y * bmpWidth] = colorBorder
                 }
 
-                runOnUiThread {
+                withContext(Dispatchers.Main) {
                     bitmap.setPixels(colors, 0, bmpWidth, 0, 0, bmpWidth, bmpHeight)
                     mBinding.imgHistogram.setImageBitmap(bitmap)
                     mIsBusy = false
@@ -839,8 +840,9 @@ class CameraActivity : AppCompatActivity() {
         mSelectCameraTimer = null
         closeCamera()
         if (::mHandler.isInitialized) {
+            mImageReaderHisto.setOnImageAvailableListener(null, null)
             closeImageReader(mImageReaderHisto)
-            mThread.quitSafely()
+            if (mThread.isAlive) mThread.quitSafely()
         }
         super.onDestroy()
     }
@@ -981,8 +983,8 @@ class CameraActivity : AppCompatActivity() {
             mBinding.txtCamera.visibility = View.INVISIBLE
         }
 
-        mThread.start()
-        mHandler = Handler(mThread.looper)
+        if (!mThread.isAlive) mThread.start()
+        if (!::mHandler.isInitialized) mHandler = Handler(mThread.looper)
         mImageReaderHisto.setOnImageAvailableListener(mImageReaderHistoListener, mHandler)
 
         setContentView(mBinding.root)
@@ -1502,7 +1504,7 @@ class CameraActivity : AppCompatActivity() {
             mSaveAsyncQueuedBytes -= item.imageBytes.size
             mSaveAsyncBusyBytes = item.imageBytes.size.toLong()
 
-            GlobalScope.launch(Dispatchers.IO) {
+            lifecycleScope.launch(Dispatchers.IO) {
                 var failed = true
                 var destination: DocumentFile? = null
 
@@ -1520,7 +1522,7 @@ class CameraActivity : AppCompatActivity() {
                     destination?.delete()
                 }
 
-                runOnUiThread {
+                withContext(Dispatchers.Main) {
                     mSaveAsyncBusy = false
                     mSaveAsyncBusyBytes = 0L
                     if (failed) mBinding.frameView.showSaveError()
@@ -1810,6 +1812,7 @@ class CameraActivity : AppCompatActivity() {
 
     private fun closeCamera() {
         cancelCaptureRetry()
+        mImageReaderJpeg?.setOnImageAvailableListener(null, null)
         val resources = synchronized(mCameraLock) {
             mCameraGeneration++
             val session = mCameraCaptureSession
