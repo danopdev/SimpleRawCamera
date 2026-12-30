@@ -60,12 +60,8 @@ class CameraActivity : AppCompatActivity() {
     )
 
     companion object {
-        val PERMISSIONS = arrayOf(
-            Manifest.permission.CAMERA,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        )
-
-        const val REQUEST_PERMISSIONS = 1
+        const val REQUEST_CAMERA_PERMISSION = 1
+        const val REQUEST_LOCATION_PERMISSION = 3
         const val INTENT_SELECT_FOLDER = 2
 
         const val HISTOGRAM_BITMAP_WIDTH = 64
@@ -212,6 +208,7 @@ class CameraActivity : AppCompatActivity() {
     private var mCameraGeneration = 0
 
     private var mSaveFolder: DocumentFile? = null
+    private val mLocationPermissionResults = mutableListOf<(Boolean) -> Unit>()
 
     private var mLocation: Location? = null
 
@@ -808,7 +805,7 @@ class CameraActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!askPermissions()) onPermissionsAllowed()
+        if (!askCameraPermission()) onPermissionsAllowed()
     }
 
     override fun onResume() {
@@ -866,7 +863,8 @@ class CameraActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         when (requestCode) {
-            REQUEST_PERMISSIONS -> handleRequestPermissions(grantResults)
+            REQUEST_CAMERA_PERMISSION -> handleCameraPermission(grantResults)
+            REQUEST_LOCATION_PERMISSION -> handleLocationPermission(grantResults)
         }
     }
 
@@ -907,25 +905,19 @@ class CameraActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun handleRequestPermissions(grantResults: IntArray) {
-        if (grantResults.size < PERMISSIONS.size) {
-            fatalError("Permissions are mandatory !")
-            return
-        }
-
-        var allowedAll = true
-        for ( result in grantResults ) {
-            if (result != PackageManager.PERMISSION_GRANTED ) {
-                allowedAll = false
-                break
-            }
-        }
-
-        if( allowedAll ) {
+    private fun handleCameraPermission(grantResults: IntArray) {
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             onPermissionsAllowed()
         } else {
-            fatalError("Permissions are mandatory !")
+            fatalError("Camera permission is mandatory !")
         }
+    }
+
+    private fun handleLocationPermission(grantResults: IntArray) {
+        val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        val callbacks = mLocationPermissionResults.toList()
+        mLocationPermissionResults.clear()
+        callbacks.forEach { it(granted) }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -945,6 +937,15 @@ class CameraActivity : AppCompatActivity() {
             startSelectFolder()
         } else {
             onValidSaveFolder()
+        }
+
+        if (settings.useLocation && !hasLocationPermission()) {
+            requestLocationPermission { granted ->
+                if (!granted) {
+                    settings.useLocation = false
+                    settings.saveProperties()
+                }
+            }
         }
     }
 
@@ -1849,15 +1850,42 @@ class CameraActivity : AppCompatActivity() {
         }
     }
 
-    private fun askPermissions(): Boolean {
-        for (permission in PERMISSIONS) {
-            if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, PERMISSIONS, REQUEST_PERMISSIONS)
-                return true
-            }
+    private fun askCameraPermission(): Boolean {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.CAMERA),
+                REQUEST_CAMERA_PERMISSION
+            )
+            return true
         }
 
         return false
+    }
+
+    fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+    fun requestLocationPermission(onResult: (Boolean) -> Unit) {
+        if (hasLocationPermission()) {
+            onResult(true)
+            return
+        }
+
+        if (mLocationPermissionResults.isNotEmpty()) {
+            mLocationPermissionResults.add(onResult)
+            return
+        }
+
+        mLocationPermissionResults.add(onResult)
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION),
+            REQUEST_LOCATION_PERMISSION
+        )
     }
 
     private fun setupCapturePhotoRequest(force: Boolean = false) {
@@ -1915,7 +1943,7 @@ class CameraActivity : AppCompatActivity() {
                     captureRequestBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true)
                 }
 
-                mLocation = if (settings.useLocation) {
+                mLocation = if (settings.useLocation && hasLocationPermission()) {
                     mLocationManager.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
                 } else {
                     null

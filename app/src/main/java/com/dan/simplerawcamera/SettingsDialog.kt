@@ -55,23 +55,34 @@ class SettingsDialog(private val cameraActivity: CameraActivity, private val lis
         binding.btnCancel.setOnClickListener { dismiss() }
 
         binding.btnOK.setOnClickListener {
-            if (CameraInfo.supportDng && CameraInfo.supportJpeg) {
-                cameraActivity.settings.takePhotoModes = binding.spinnerPhotoModes.selectedItemPosition
+            val useLocation = binding.switchLocation.isChecked
+            val applySettings = { locationEnabled: Boolean ->
+                if (CameraInfo.supportDng && CameraInfo.supportJpeg) {
+                    cameraActivity.settings.takePhotoModes = binding.spinnerPhotoModes.selectedItemPosition
+                }
+
+                cameraActivity.settings.noiseReduction = binding.switchNoiseReduction.isChecked
+                cameraActivity.settings.continuousMode = binding.switchContinuousMode.isChecked
+                cameraActivity.settings.showGrid = binding.switchShowGrid.isChecked
+                cameraActivity.settings.frameType = binding.spinnerShowFraming.selectedItemPosition
+                cameraActivity.settings.showDebugInfo = binding.switchShowDebugInfo.isChecked
+                cameraActivity.settings.useLocation = locationEnabled
+                cameraActivity.settings.enableHapticFeedback = binding.switchHapticFeedback.isChecked
+                cameraActivity.settings.whiteBalance = binding.spinnerWhiteBallance.selectedItemPosition
+
+                cameraActivity.settings.saveProperties()
+                listenerOK.invoke()
+                dismiss()
             }
 
-            cameraActivity.settings.noiseReduction = binding.switchNoiseReduction.isChecked
-            cameraActivity.settings.continuousMode = binding.switchContinuousMode.isChecked
-            cameraActivity.settings.showGrid = binding.switchShowGrid.isChecked
-            cameraActivity.settings.frameType = binding.spinnerShowFraming.selectedItemPosition
-            cameraActivity.settings.showDebugInfo = binding.switchShowDebugInfo.isChecked
-            cameraActivity.settings.useLocation = binding.switchLocation.isChecked
-            cameraActivity.settings.enableHapticFeedback = binding.switchHapticFeedback.isChecked
-            cameraActivity.settings.whiteBalance = binding.spinnerWhiteBallance.selectedItemPosition
+            if (useLocation && !cameraActivity.hasLocationPermission()) {
+                cameraActivity.requestLocationPermission { granted ->
+                    applySettings(granted)
+                }
+                return@setOnClickListener
+            }
 
-            cameraActivity.settings.saveProperties()
-
-            listenerOK.invoke()
-            dismiss()
+            applySettings(useLocation)
         }
 
         binding.txtVersion.text =
